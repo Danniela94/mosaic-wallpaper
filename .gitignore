@@ -2,3 +2,6 @@ __pycache__/
 *.py[cod]
 config.json
 .venv/
+build/
+dist/
+*.spec
