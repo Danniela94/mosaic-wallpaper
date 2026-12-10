@@ -1,6 +1,6 @@
 # Mosaic Wallpaper
 
-Aplicación de escritorio para Windows que crea mosaicos con imágenes de una carpeta y los aplica como fondo. La interfaz recomienda la cantidad de imágenes según la resolución, permite mostrarlas completas o recortarlas para llenar cada celda y puede seguir funcionando desde la bandeja del sistema.
+Aplicación de escritorio para Windows que crea mosaicos con imágenes de una carpeta y los aplica como fondo. Analiza la proporción típica de las imágenes para recomendar una cantidad que se ajuste a la resolución. El modo predeterminado conserva cada imagen completa y rellena los laterales con una versión difuminada de esa misma foto.
 
 ## Usar la versión empaquetada
 
@@ -20,9 +20,9 @@ py app.py
 ## Funciones
 
 - Selección de carpeta, resolución, cantidad de imágenes e intervalo.
-- Recomendación aproximada de una imagen por celda de 320×180 píxeles. Por ejemplo, 5760×1080 sugiere 108 imágenes.
-- Distribución de celdas que cubre todo el lienzo, incluso si la cantidad no forma una cuadrícula exacta.
-- Encuadre **Sin recortar** como opción predeterminada, o **Llenar (recortar)**.
+- Analiza hasta 500 imágenes de la carpeta y estima su proporción mediana para recomendar la cantidad.
+- Distribuye celdas por toda la resolución, incluso cuando la cantidad no forma una cuadrícula exacta.
+- **Sin recortar** muestra la foto completa sobre un fondo difuminado; **Llenar (recortar)** llena la celda recortando bordes.
 - Al cerrar la ventana, la aplicación queda en la bandeja del sistema. Usa **Salir** en el menú de la bandeja para detenerla por completo.
 - Opción **Iniciar Mosaic Wallpaper con Windows** para registrar el arranque automático de tu usuario.
 - Configuración y fondo generado en `%APPDATA%\MosaicWallpaper`.
