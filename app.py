@@ -6,6 +6,7 @@ import json
 import math
 import os
 import random
+import statistics
 import sys
 import threading
 import tkinter as tk
@@ -13,7 +14,7 @@ from pathlib import Path
 from queue import Empty, Queue
 from tkinter import filedialog, messagebox, ttk
 
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 try:
     import pystray
@@ -53,12 +54,33 @@ def load_config() -> dict:
     return DEFAULTS.copy()
 
 
-def recommended_count(width: int, height: int) -> int:
-    """Suggest roughly one 320×180 tile per screen-sized area."""
-    return max(1, math.ceil(width / TARGET_TILE_WIDTH) * math.ceil(height / TARGET_TILE_HEIGHT))
+def recommended_count(width: int, height: int, source_aspect: float = 16 / 9, available: int = 0) -> int:
+    """Suggest enough tiles for the screen and the collection's typical image shape."""
+    source_aspect = max(0.35, min(source_aspect, 4.0))
+    tile_area = TARGET_TILE_HEIGHT**2 * source_aspect
+    count = max(1, math.ceil(width * height / tile_area))
+    return min(count, available) if available > 0 else count
 
 
-def make_mosaic(folder: Path, width: int, height: int, count: int, fit_mode: str) -> tuple[Image.Image, int]:
+def measure_folder(folder: Path) -> tuple[float, int]:
+    """Estimate the typical image aspect ratio from up to 500 files."""
+    files = [path for path in folder.iterdir() if path.is_file() and path.suffix.lower() in EXTENSIONS]
+    sample = random.sample(files, min(500, len(files)))
+    aspects: list[float] = []
+    for path in sample:
+        try:
+            with Image.open(path) as image:
+                width, height = image.size
+                if image.getexif().get(274) in (5, 6, 7, 8):
+                    width, height = height, width
+                if height:
+                    aspects.append(width / height)
+        except (OSError, ValueError, Image.DecompressionBombError):
+            continue
+    return (statistics.median(aspects) if aspects else 16 / 9), len(files)
+
+
+def make_mosaic(folder: Path, width: int, height: int, count: int, fit_mode: str, source_aspect: float) -> tuple[Image.Image, int]:
     files = [path for path in folder.iterdir() if path.is_file() and path.suffix.lower() in EXTENSIONS]
     if not files:
         raise ValueError("No encontré imágenes compatibles en esa carpeta.")
@@ -75,8 +97,9 @@ def make_mosaic(folder: Path, width: int, height: int, count: int, fit_mode: str
     if not usable:
         raise ValueError("No pude leer imágenes válidas en esa carpeta.")
 
-    # Choose a near-16:9 grid and spread every row across the full canvas.
-    rows = max(1, min(len(usable), round(math.sqrt(len(usable) * height * (16 / 9) / width))))
+    # Match cell proportions to the selected folder while covering the full canvas.
+    target_aspect = max(0.35, min(source_aspect, 4.0))
+    rows = max(1, min(len(usable), round(math.sqrt(len(usable) * height * target_aspect / width))))
     base, extra = divmod(len(usable), rows)
     row_counts = [base + (1 if row < extra else 0) for row in range(rows)]
     canvas = Image.new("RGB", (width, height), BACKGROUND)
@@ -99,7 +122,10 @@ def make_mosaic(folder: Path, width: int, height: int, count: int, fit_mode: str
                     if fit_mode == "Llenar (recortar)":
                         tile = ImageOps.fit(source, (cell_w, cell_h), method=Image.Resampling.LANCZOS)
                     else:
-                        tile = Image.new("RGBA", (cell_w, cell_h), (*BACKGROUND, 255))
+                        # The full image stays visible; a blurred cover of that same image
+                        # fills the side bands so portrait photos do not sit in dark bars.
+                        tile = ImageOps.fit(source, (cell_w, cell_h), method=Image.Resampling.LANCZOS)
+                        tile = tile.filter(ImageFilter.GaussianBlur(radius=max(5, min(cell_w, cell_h) // 12)))
                         contained = ImageOps.contain(source, (cell_w, cell_h), method=Image.Resampling.LANCZOS)
                         tile.alpha_composite(contained, ((cell_w - contained.width) // 2, (cell_h - contained.height) // 2))
                     canvas.paste(tile.convert("RGB"), (x0, y0))
@@ -128,6 +154,10 @@ class MosaicApp:
         self.timer = None
         self.preview_image = None
         self.tray_icon = None
+        self.folder_aspect = 16 / 9
+        self.available_images = 0
+        self.folder_scan_job = None
+        self.folder_scan_id = 0
         self.output = APP_DATA_DIR / "mosaic-wallpaper.jpg"
 
         root.title("Mosaic Wallpaper")
@@ -138,6 +168,7 @@ class MosaicApp:
         self._build()
         self._start_tray_icon()
         root.after(100, self._poll_events)
+        root.after(350, self._scan_folder_profile)
         root.protocol("WM_DELETE_WINDOW", self._hide_to_tray)
         if self.auto_var.get():
             root.after(250, lambda: self._generate(apply=True))
@@ -175,6 +206,7 @@ class MosaicApp:
         self.auto_var = tk.BooleanVar(value=bool(self.config["auto"]))
         self.fit_mode_var = tk.StringVar(value=self.config["fit_mode"])
         self.startup_var = tk.BooleanVar(value=bool(self.config["startup"]))
+        self.folder_var.trace_add("write", self._queue_folder_scan)
 
         ttk.Label(card, text="Carpeta de imágenes", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=7, padx=(0, 12))
         ttk.Entry(card, textvariable=self.folder_var).grid(row=0, column=1, sticky="ew", pady=7)
@@ -228,16 +260,40 @@ class MosaicApp:
             width, height = int(self.width_var.get()), int(self.height_var.get())
             if width < 1 or height < 1:
                 raise ValueError
-            count = recommended_count(width, height)
-            self.recommendation.configure(text=f"Sugerencia: {count} imágenes · celdas de aprox. {TARGET_TILE_WIDTH}×{TARGET_TILE_HEIGHT} px")
+            count = recommended_count(width, height, self.folder_aspect, self.available_images)
+            detail = f" · {self.available_images} disponibles" if self.available_images else " · analizando carpeta…"
+            self.recommendation.configure(text=f"Sugerencia: {count} imágenes{detail}")
         except (ValueError, tk.TclError):
             self.recommendation.configure(text="Ingresa una resolución válida para calcular la sugerencia.")
 
     def _use_recommended(self):
         try:
-            self.count_var.set(str(recommended_count(int(self.width_var.get()), int(self.height_var.get()))))
+            self.count_var.set(str(recommended_count(int(self.width_var.get()), int(self.height_var.get()), self.folder_aspect, self.available_images)))
         except ValueError:
             messagebox.showerror("Resolución inválida", "Ingresa el ancho y el alto como números enteros.")
+
+    def _queue_folder_scan(self, *_):
+        self.folder_scan_id += 1
+        if self.folder_scan_job:
+            self.root.after_cancel(self.folder_scan_job)
+        self.folder_scan_job = self.root.after(600, self._scan_folder_profile)
+
+    def _scan_folder_profile(self):
+        self.folder_scan_job = None
+        folder = Path(self.folder_var.get().strip())
+        request_id = self.folder_scan_id
+        if not folder.is_dir():
+            self.available_images = 0
+            self._update_recommendation()
+            return
+        threading.Thread(target=self._folder_profile_worker, args=(folder, request_id), daemon=True).start()
+
+    def _folder_profile_worker(self, folder: Path, request_id: int):
+        try:
+            aspect, count = measure_folder(folder)
+            self.events.put(("profile", request_id, str(folder), aspect, count, None))
+        except OSError as error:
+            self.events.put(("profile", request_id, str(folder), 16 / 9, 0, str(error)))
 
     def _browse(self):
         path = filedialog.askdirectory(initialdir=self.folder_var.get() or str(Path.home()))
@@ -342,6 +398,7 @@ class MosaicApp:
                 self.config["height"],
                 self.config["count"],
                 self.config["fit_mode"],
+                self.folder_aspect,
             )
             APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
             mosaic.save(self.output, "JPEG", quality=94, optimize=True)
@@ -355,6 +412,18 @@ class MosaicApp:
         try:
             event = self.events.get_nowait()
         except Empty:
+            self.root.after(100, self._poll_events)
+            return
+        if event[0] == "profile":
+            _, request_id, folder, aspect, count, error = event
+            if request_id == self.folder_scan_id and folder == self.folder_var.get().strip():
+                if not error:
+                    self.folder_aspect = aspect
+                    self.available_images = count
+                    self._update_recommendation()
+                    self.status.set(f"Carpeta analizada · proporción típica {aspect:.2f}:1 · {count} imágenes")
+                else:
+                    self.status.set(f"No pude analizar la carpeta: {error}")
             self.root.after(100, self._poll_events)
             return
         self.busy = False
