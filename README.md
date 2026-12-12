@@ -24,7 +24,7 @@ py app.py
 - Analiza hasta 500 imágenes de la carpeta y estima su proporción mediana para recomendar la cantidad.
 - Distribuye celdas por toda la resolución, incluso cuando la cantidad no forma una cuadrícula exacta.
 - Alterna entre **Difuminado** y **Saturado · Original**. El segundo reproduce el algoritmo de `original.py`: miniaturas proporcionales con ancho máximo de la mitad del mosaico y alto máximo de `mosaic_height // filas`, colocadas en secuencia de izquierda a derecha.
-- La vista previa se limpia al cambiar el estilo y muestra el modo del render para que no se confunda con el anterior.
+- La vista previa se regenera automáticamente al cambiar el estilo y muestra el modo aplicado al render.
 - Al cerrar la ventana, la aplicación queda en la bandeja del sistema. Usa **Salir** en el menú de la bandeja para detenerla por completo.
 - Opción **Iniciar Mosaic Wallpaper con Windows** para registrar el arranque automático de tu usuario.
 - Configuración y fondo generado en `%APPDATA%\MosaicWallpaper`.
