@@ -177,6 +177,7 @@ class MosaicApp:
         self.events: Queue = Queue()
         self.busy = False
         self.timer = None
+        self.style_preview_job = None
         self.preview_image = None
         self.tray_icon = None
         self.folder_aspect = 16 / 9
@@ -331,6 +332,13 @@ class MosaicApp:
         self.preview.configure(image="", text=f"ESTILO {self.style_mode_var.get().upper()} SELECCIONADO\nGenera una vista previa para ver este render.")
         if hasattr(self, "status"):
             self.status.set(f"ESTILO {self.style_mode_var.get().upper()}  ·  VISTA PREVIA PENDIENTE")
+        if self.style_preview_job:
+            self.root.after_cancel(self.style_preview_job)
+        self.style_preview_job = self.root.after(180, self._render_selected_style)
+
+    def _render_selected_style(self):
+        self.style_preview_job = None
+        self._generate(apply=False)
 
     def _field_label(self, parent, text, row):
         ttk.Label(parent, text=text, style="CardEyebrow.TLabel").grid(row=row, column=0, sticky="w", pady=7, padx=(0, 16))
