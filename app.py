@@ -14,7 +14,7 @@ from pathlib import Path
 from queue import Empty, Queue
 from tkinter import filedialog, messagebox, ttk
 
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 try:
     import pystray
@@ -88,53 +88,45 @@ def measure_folder(folder: Path) -> tuple[float, int]:
     return (statistics.median(aspects) if aspects else 16 / 9), len(files)
 
 
-def image_aspect(path: Path) -> float:
-    with Image.open(path) as image:
-        width, height = image.size
-        if image.getexif().get(274) in (5, 6, 7, 8):
-            width, height = height, width
-        return width / max(1, height)
-
-
-def distribute_widths(total_width: int, ratios: list[float]) -> list[int]:
-    """Allocate positive integer cell widths whose sum exactly covers a row."""
-    if len(ratios) > total_width:
-        raise ValueError("Hay demasiadas imágenes para el ancho de una fila.")
-    ratio_sum = sum(ratios)
-    exact = [total_width * ratio / ratio_sum for ratio in ratios]
-    widths = [max(1, int(value)) for value in exact]
-    difference = total_width - sum(widths)
-    if difference > 0:
-        order = sorted(range(len(widths)), key=lambda i: exact[i] - int(exact[i]), reverse=True)
-        for index in range(difference):
-            widths[order[index % len(order)]] += 1
-    elif difference < 0:
-        order = sorted(range(len(widths)), key=lambda i: widths[i], reverse=True)
-        for _ in range(-difference):
-            target = next((index for index in order if widths[index] > 1), None)
-            if target is None:
-                raise ValueError("No se pudieron ajustar las celdas al ancho del mosaico.")
-            widths[target] -= 1
-            order.sort(key=lambda i: widths[i], reverse=True)
-    return widths
-
-
 def make_mosaic(folder: Path, width: int, height: int, count: int, rows: int, style_mode: str) -> tuple[Image.Image, int]:
     files = [path for path in folder.iterdir() if path.is_file() and path.suffix.lower() in EXTENSIONS]
     if not files:
         raise ValueError("No encontré imágenes compatibles en esa carpeta.")
 
     candidates = random.sample(files, min(count, len(files)))
-    usable: list[tuple[Path, float]] = []
+    usable: list[Path] = []
     for path in candidates:
         try:
             with Image.open(path) as source:
                 source.verify()
-            usable.append((path, image_aspect(path)))
+            usable.append(path)
         except (OSError, ValueError, Image.DecompressionBombError):
             continue
     if not usable:
         raise ValueError("No pude leer imágenes válidas en esa carpeta.")
+
+    if style_mode == "Saturado":
+        # Match original.py: proportional thumbnails, pasted left-to-right, then
+        # wrap to the next line. The selected row count controls thumbnail height.
+        canvas = Image.new("RGB", (width, height), "black")
+        x = 0
+        y = 0
+        max_tile_size = (max(1, width // 2), max(1, height // rows))
+        used = 0
+        for path in usable:
+            try:
+                with Image.open(path) as source:
+                    image = ImageOps.exif_transpose(source).convert("RGB")
+                    image.thumbnail(max_tile_size, Image.Resampling.LANCZOS)
+                canvas.paste(image, (x, y))
+                x += image.width
+                if x >= width:
+                    x = 0
+                    y += image.height
+                used += 1
+            except (OSError, ValueError, Image.DecompressionBombError):
+                continue
+        return canvas, used
 
     rows = max(1, min(rows, len(usable)))
     base, extra = divmod(len(usable), rows)
@@ -149,27 +141,18 @@ def make_mosaic(folder: Path, width: int, height: int, count: int, rows: int, st
         cell_h = max(1, y1 - y0)
         group = usable[image_index:image_index + columns]
         image_index += columns
-        if style_mode == "Saturado":
-            ratios = [max(0.25, min(aspect, 4.0)) for _, aspect in group]
-            widths = distribute_widths(width, ratios)
-        else:
-            widths = [round(width * (column + 1) / columns) - round(width * column / columns) for column in range(columns)]
+        widths = [round(width * (column + 1) / columns) - round(width * column / columns) for column in range(columns)]
 
         x0 = 0
-        for (path, _), cell_w in zip(group, widths):
+        for path, cell_w in zip(group, widths):
             cell_w = max(1, cell_w)
             try:
                 with Image.open(path) as source:
                     source = ImageOps.exif_transpose(source).convert("RGBA")
-                    if style_mode == "Saturado":
-                        tile = ImageOps.fit(source, (cell_w, cell_h), method=Image.Resampling.LANCZOS)
-                        tile = ImageEnhance.Color(tile).enhance(1.35)
-                        tile = ImageEnhance.Contrast(tile).enhance(1.08)
-                    else:
-                        tile = ImageOps.fit(source, (cell_w, cell_h), method=Image.Resampling.LANCZOS)
-                        tile = tile.filter(ImageFilter.GaussianBlur(radius=max(5, cell_h // 12)))
-                        contained = ImageOps.contain(source, (cell_w, cell_h), method=Image.Resampling.LANCZOS)
-                        tile.alpha_composite(contained, ((cell_w - contained.width) // 2, (cell_h - contained.height) // 2))
+                    tile = ImageOps.fit(source, (cell_w, cell_h), method=Image.Resampling.LANCZOS)
+                    tile = tile.filter(ImageFilter.GaussianBlur(radius=max(5, cell_h // 12)))
+                    contained = ImageOps.contain(source, (cell_w, cell_h), method=Image.Resampling.LANCZOS)
+                    tile.alpha_composite(contained, ((cell_w - contained.width) // 2, (cell_h - contained.height) // 2))
                     canvas.paste(tile.convert("RGB"), (x0, y0))
                     used += 1
             except (OSError, ValueError, Image.DecompressionBombError):
@@ -203,8 +186,8 @@ class MosaicApp:
         self.output = APP_DATA_DIR / "mosaic-wallpaper.jpg"
 
         root.title("MOSAIC // WALLPAPER")
-        root.geometry("850x720")
-        root.minsize(700, 650)
+        root.geometry("1200x780")
+        root.minsize(940, 660)
         root.configure(bg="#080d18")
         self._style()
         self._build()
@@ -239,11 +222,11 @@ class MosaicApp:
         style.map("Card.TRadiobutton", foreground=[("active", "#ffffff")], background=[("active", "#101a2b")])
 
     def _build(self):
-        outer = ttk.Frame(self.root, padding=24)
+        outer = ttk.Frame(self.root, padding=20)
         outer.pack(fill="both", expand=True)
 
         header = ttk.Frame(outer)
-        header.pack(fill="x", pady=(0, 18))
+        header.pack(fill="x", pady=(0, 16))
         logo = tk.Canvas(header, width=42, height=42, bg="#080d18", highlightthickness=0)
         logo.pack(side="left", padx=(0, 12))
         logo.create_rectangle(4, 4, 18, 18, outline=ACCENT, width=2)
@@ -253,12 +236,17 @@ class MosaicApp:
         titles = ttk.Frame(header)
         titles.pack(side="left", fill="x", expand=True)
         ttk.Label(titles, text="MOSAIC // WALLPAPER", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(titles, text="CONTROL DE COMPOSICIÓN  /  DESKTOP ENGINE", style="Eyebrow.TLabel").pack(anchor="w", pady=(2, 0))
-        ttk.Label(outer, text="Al cerrar la ventana, el motor permanece activo en la bandeja del sistema.", style="Hint.TLabel").pack(anchor="w", pady=(0, 15))
+        ttk.Label(titles, text="DESKTOP ENGINE  /  CONTROL DE COMPOSICIÓN", style="Eyebrow.TLabel").pack(anchor="w", pady=(2, 0))
 
-        card = ttk.Frame(outer, style="Card.TFrame", padding=18)
-        card.pack(fill="x")
-        card.columnconfigure(1, weight=1)
+        body = ttk.Frame(outer)
+        body.pack(fill="both", expand=True)
+        settings = ttk.Frame(body, style="Card.TFrame", padding=16, width=360)
+        settings.pack(side="left", fill="y")
+        settings.pack_propagate(False)
+        main = ttk.Frame(body, style="Card.TFrame", padding=16)
+        main.pack(side="left", fill="both", expand=True, padx=(14, 0))
+
+        ttk.Label(settings, text="AJUSTES DEL MOSAICO", style="Eyebrow.TLabel").pack(anchor="w", pady=(0, 12))
         self.folder_var = tk.StringVar(value=str(self.config["folder"]))
         self.width_var = tk.StringVar(value=str(self.config["width"]))
         self.height_var = tk.StringVar(value=str(self.config["height"]))
@@ -271,66 +259,78 @@ class MosaicApp:
         self.folder_var.trace_add("write", self._queue_folder_scan)
         self.height_var.trace_add("write", self._update_row_hint)
         self.rows_var.trace_add("write", self._update_row_hint)
-
-        self._field_label(card, "01  /  CARPETA", 0)
-        ttk.Entry(card, textvariable=self.folder_var).grid(row=0, column=1, sticky="ew", pady=7)
-        ttk.Button(card, text="EXPLORAR", command=self._browse).grid(row=0, column=2, padx=(9, 0), pady=7)
-
-        self._field_label(card, "02  /  RESOLUCIÓN", 1)
-        size = ttk.Frame(card, style="Card.TFrame")
-        size.grid(row=1, column=1, columnspan=2, sticky="w", pady=7)
-        ttk.Entry(size, textvariable=self.width_var, width=10).pack(side="left")
-        ttk.Label(size, text="  ×  ", style="Card.TLabel").pack(side="left")
-        ttk.Entry(size, textvariable=self.height_var, width=10).pack(side="left")
-
-        self._field_label(card, "03  /  IMÁGENES", 2)
-        ttk.Entry(card, textvariable=self.count_var, width=12).grid(row=2, column=1, sticky="w", pady=7)
-        suggestion = ttk.Frame(card, style="Card.TFrame")
-        suggestion.grid(row=3, column=1, columnspan=2, sticky="w", pady=(0, 7))
-        self.recommendation = ttk.Label(suggestion, text="", style="CardHint.TLabel")
-        self.recommendation.pack(side="left")
-        ttk.Button(suggestion, text="APLICAR SUGERENCIA", command=self._use_recommended).pack(side="left", padx=(12, 0))
         self.width_var.trace_add("write", self._update_recommendation)
         self.height_var.trace_add("write", self._update_recommendation)
+        self.rows_var.trace_add("write", self._update_recommendation)
+        self.style_mode_var.trace_add("write", self._on_style_change)
 
-        self._field_label(card, "04  /  FILAS", 4)
-        row_control = ttk.Frame(card, style="Card.TFrame")
-        row_control.grid(row=4, column=1, sticky="w", pady=7)
+        form = ttk.Frame(settings, style="Card.TFrame")
+        form.pack(fill="x")
+        form.columnconfigure(0, weight=1)
+        self._field_label(form, "01  /  CARPETA", 0)
+        ttk.Entry(form, textvariable=self.folder_var).grid(row=1, column=0, sticky="ew", pady=(0, 5))
+        ttk.Button(form, text="EXPLORAR CARPETA", command=self._browse).grid(row=2, column=0, sticky="ew", pady=(0, 11))
+
+        self._field_label(form, "02  /  RESOLUCIÓN", 3)
+        size = ttk.Frame(form, style="Card.TFrame")
+        size.grid(row=4, column=0, sticky="w", pady=(0, 10))
+        ttk.Entry(size, textvariable=self.width_var, width=9).pack(side="left")
+        ttk.Label(size, text="  ×  ", style="Card.TLabel").pack(side="left")
+        ttk.Entry(size, textvariable=self.height_var, width=9).pack(side="left")
+
+        self._field_label(form, "03  /  IMÁGENES", 5)
+        ttk.Entry(form, textvariable=self.count_var, width=12).grid(row=6, column=0, sticky="w", pady=(0, 4))
+        self.recommendation = ttk.Label(form, text="", style="CardHint.TLabel", wraplength=320)
+        self.recommendation.grid(row=7, column=0, sticky="w", pady=(0, 5))
+        ttk.Button(form, text="USAR CANTIDAD SUGERIDA", command=self._use_recommended).grid(row=8, column=0, sticky="ew", pady=(0, 11))
+
+        self._field_label(form, "04  /  FILAS", 9)
+        row_control = ttk.Frame(form, style="Card.TFrame")
+        row_control.grid(row=10, column=0, sticky="ew", pady=(0, 3))
         ttk.Spinbox(row_control, from_=1, to=60, textvariable=self.rows_var, width=8).pack(side="left")
         self.row_hint = ttk.Label(row_control, text="", style="CardHint.TLabel")
-        self.row_hint.pack(side="left", padx=(12, 0))
-        ttk.Label(card, text="Alto aproximado por fila: altura ÷ filas", style="CardHint.TLabel").grid(row=4, column=2, sticky="e", padx=(8, 0))
+        self.row_hint.pack(side="left", padx=(10, 0))
 
-        self._field_label(card, "05  /  ESTILO", 5)
-        modes = ttk.Frame(card, style="Card.TFrame")
-        modes.grid(row=5, column=1, columnspan=2, sticky="w", pady=8)
-        ttk.Radiobutton(modes, text="DIFUMINADO", variable=self.style_mode_var, value="Difuminado", style="Card.TRadiobutton").pack(side="left")
-        ttk.Radiobutton(modes, text="SATURADO · ORIGINAL", variable=self.style_mode_var, value="Saturado", style="Card.TRadiobutton").pack(side="left", padx=(18, 0))
-        ttk.Label(card, text="Saturado: mosaico directo con color realzado, sin fondo borroso.", style="CardHint.TLabel").grid(row=6, column=1, columnspan=2, sticky="w", pady=(0, 5))
+        self._field_label(form, "05  /  ESTILO", 11)
+        self.mode_radios = []
+        diffuse = ttk.Radiobutton(form, text="DIFUMINADO", variable=self.style_mode_var, value="Difuminado", style="Card.TRadiobutton")
+        diffuse.grid(row=12, column=0, sticky="w", pady=2)
+        saturated = ttk.Radiobutton(form, text="SATURADO · ORIGINAL", variable=self.style_mode_var, value="Saturado", style="Card.TRadiobutton")
+        saturated.grid(row=13, column=0, sticky="w", pady=2)
+        self.mode_radios.extend([diffuse, saturated])
+        ttk.Label(form, text="Original: miniaturas proporcionales en secuencia.", style="CardHint.TLabel", wraplength=320).grid(row=14, column=0, sticky="w", pady=(1, 10))
 
-        self._field_label(card, "06  /  INTERVALO", 7)
-        ttk.Entry(card, textvariable=self.interval_var, width=12).grid(row=7, column=1, sticky="w", pady=7)
-        ttk.Checkbutton(card, text="CAMBIO AUTOMÁTICO DE FONDO", variable=self.auto_var, command=self._toggle_auto).grid(row=8, column=1, sticky="w", pady=(8, 3))
-        ttk.Checkbutton(card, text="INICIAR CON WINDOWS", variable=self.startup_var, command=self._toggle_startup).grid(row=9, column=1, sticky="w", pady=(3, 2))
+        self._field_label(form, "06  /  INTERVALO · MIN", 15)
+        ttk.Entry(form, textvariable=self.interval_var, width=10).grid(row=16, column=0, sticky="w", pady=(0, 8))
+        ttk.Checkbutton(form, text="CAMBIO AUTOMÁTICO", variable=self.auto_var, command=self._toggle_auto).grid(row=17, column=0, sticky="w", pady=2)
+        ttk.Checkbutton(form, text="INICIAR CON WINDOWS", variable=self.startup_var, command=self._toggle_startup).grid(row=18, column=0, sticky="w", pady=2)
 
-        preview_card = ttk.Frame(outer, style="Card.TFrame", padding=12)
-        preview_card.pack(fill="both", expand=True, pady=14)
-        preview_head = ttk.Frame(preview_card, style="Card.TFrame")
-        preview_head.pack(fill="x", pady=(0, 8))
-        ttk.Label(preview_head, text="RENDER PREVIEW", style="Eyebrow.TLabel").pack(side="left")
+        toolbar = ttk.Frame(main, style="Card.TFrame")
+        toolbar.pack(fill="x", pady=(0, 12))
+        ttk.Label(toolbar, text="VISTA PRINCIPAL", style="Eyebrow.TLabel").pack(side="left", pady=8)
+        self.save_button = ttk.Button(toolbar, text="GUARDAR AJUSTES", command=self._save)
+        self.save_button.pack(side="right", padx=(8, 0))
+        self.apply_button = ttk.Button(toolbar, text="GENERAR Y APLICAR", style="Accent.TButton", command=lambda: self._generate(apply=True))
+        self.apply_button.pack(side="right")
+        self.preview_button = ttk.Button(toolbar, text="VISTA PREVIA", command=self._generate)
+        self.preview_button.pack(side="right", padx=(8, 0))
+
+        preview_card = ttk.Frame(main, style="Card.TFrame", padding=10)
+        preview_card.pack(fill="both", expand=True)
         self.preview = ttk.Label(preview_card, text="PREVIEW // AÚN SIN GENERAR", anchor="center", style="CardHint.TLabel")
         self.preview.pack(fill="both", expand=True)
-        self.status = tk.StringVar(value="SISTEMA LISTO  ·  VENTANA → BANDEJA")
-        ttk.Label(outer, textvariable=self.status, style="Eyebrow.TLabel", wraplength=840).pack(anchor="w", pady=(0, 9))
-
-        actions = ttk.Frame(outer)
-        actions.pack(fill="x")
-        ttk.Button(actions, text="GUARDAR AJUSTES", command=self._save).pack(side="left")
-        ttk.Button(actions, text="VISTA PREVIA", command=self._generate).pack(side="right", padx=(8, 0))
-        self.apply_button = ttk.Button(actions, text="GENERAR Y APLICAR", style="Accent.TButton", command=lambda: self._generate(apply=True))
-        self.apply_button.pack(side="right")
+        self.status = tk.StringVar(value="SISTEMA LISTO  ·  LA VENTANA SE PUEDE MINIMIZAR A LA BANDEJA")
+        ttk.Label(main, textvariable=self.status, style="Eyebrow.TLabel", wraplength=760).pack(anchor="w", pady=(10, 0))
         self._update_recommendation()
         self._update_row_hint()
+
+    def _on_style_change(self, *_):
+        if not hasattr(self, "preview"):
+            return
+        self.preview_image = None
+        self.preview.configure(image="", text=f"ESTILO {self.style_mode_var.get().upper()} SELECCIONADO\nGenera una vista previa para ver este render.")
+        if hasattr(self, "status"):
+            self.status.set(f"ESTILO {self.style_mode_var.get().upper()}  ·  VISTA PREVIA PENDIENTE")
 
     def _field_label(self, parent, text, row):
         ttk.Label(parent, text=text, style="CardEyebrow.TLabel").grid(row=row, column=0, sticky="w", pady=7, padx=(0, 16))
@@ -483,25 +483,29 @@ class MosaicApp:
             messagebox.showerror("Revisa la configuración", "Verifica la carpeta y los valores ingresados.")
             return
         self.busy = True
+        config = self.config.copy()
         self.apply_button.state(["disabled"])
-        self.status.set("GENERANDO MOSAICO…")
-        threading.Thread(target=self._worker, args=(apply,), daemon=True).start()
+        self.preview_button.state(["disabled"])
+        for radio in self.mode_radios:
+            radio.state(["disabled"])
+        self.status.set(f"GENERANDO MOSAICO {config['style_mode'].upper()}…")
+        threading.Thread(target=self._worker, args=(apply, config), daemon=True).start()
 
-    def _worker(self, apply):
+    def _worker(self, apply, config):
         try:
             mosaic, used = make_mosaic(
-                Path(self.config["folder"]),
-                self.config["width"],
-                self.config["height"],
-                self.config["count"],
-                self.config["rows"],
-                self.config["style_mode"],
+                Path(config["folder"]),
+                config["width"],
+                config["height"],
+                config["count"],
+                config["rows"],
+                config["style_mode"],
             )
             APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
             mosaic.save(self.output, "JPEG", quality=94, optimize=True)
             if apply:
                 apply_wallpaper(self.output)
-            self.events.put(("done", mosaic.copy(), used, apply))
+            self.events.put(("done", mosaic.copy(), used, apply, config["style_mode"]))
         except Exception as error:
             self.events.put(("error", str(error)))
 
@@ -525,19 +529,23 @@ class MosaicApp:
             return
         self.busy = False
         self.apply_button.state(["!disabled"])
+        self.preview_button.state(["!disabled"])
+        for radio in self.mode_radios:
+            radio.state(["!disabled"])
         if event[0] == "error":
             self.status.set("ERROR AL GENERAR EL MOSAICO")
             messagebox.showerror("Error al crear el collage", event[1])
         else:
-            _, mosaic, used, applied = event
+            _, mosaic, used, applied, style_mode = event
             mosaic.thumbnail((780, 340), Image.Resampling.LANCZOS)
             from PIL import ImageTk
 
             self.preview_image = ImageTk.PhotoImage(mosaic)
             self.preview.configure(image=self.preview_image, text="")
-            self.status.set(f"RENDER COMPLETO  ·  {used} IMÁGENES")
+            self.preview_mode = style_mode
+            self.status.set(f"RENDER {style_mode.upper()} COMPLETO  ·  {used} IMÁGENES")
             if applied:
-                self.status.set(f"FONDO APLICADO  ·  {used} IMÁGENES  ·  ACTIVA EN SEGUNDO PLANO")
+                self.status.set(f"FONDO {style_mode.upper()} APLICADO  ·  {used} IMÁGENES  ·  ACTIVA EN SEGUNDO PLANO")
         if self.auto_var.get():
             self._schedule()
         self.root.after(100, self._poll_events)
